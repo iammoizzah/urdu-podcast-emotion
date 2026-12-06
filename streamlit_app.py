@@ -5,8 +5,14 @@ columns. The app encodes every clip with the same multilingual sentence encoder
 used in training, classifies the emotion with our PyTorch MLP, and shows the
 per-clip predictions, the emotion share per 5-minute bin, and a clip timeline.
 """
-import io, time
-import numpy as np, pandas as pd, torch, torch.nn as nn, streamlit as st
+import io
+import time
+from pathlib import Path
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn as nn
+import streamlit as st
 import altair as alt
 
 st.set_page_config(page_title="Urdu podcast emotions", layout="wide")
@@ -24,11 +30,34 @@ class MLP(nn.Module):
         return self.net(x)
 
 
+HERE = Path(__file__).resolve().parent
+MODEL_NAME = "emotion_mlp.pt"
+
+
+def find_model():
+    """Find the weights next to this script, in model/, or anywhere below the repo root."""
+    for p in [HERE / "model" / MODEL_NAME, HERE / MODEL_NAME, Path.cwd() / "model" / MODEL_NAME]:
+        if p.is_file():
+            return p
+    hits = sorted(HERE.rglob(MODEL_NAME))
+    return hits[0] if hits else None
+
+
 @st.cache_resource(show_spinner="Loading the encoder and classifier (first run only)...")
 def load_models():
-    ckpt = torch.load("model/emotion_mlp.pt", map_location="cpu", weights_only=False)
+    path = find_model()
+    if path is None:
+        st.error(f"Model file `{MODEL_NAME}` not found. Upload it to the repository as "
+                 f"`model/{MODEL_NAME}` (next to `streamlit_app.py`), then reboot the app.")
+        st.stop()
+    if path.stat().st_size < 10_000:
+        st.error(f"`{path.name}` is only {path.stat().st_size} bytes, so it is probably a Git LFS pointer, "
+                 "not the real weights. Upload the actual 0.8 MB file through GitHub's web upload.")
+        st.stop()
+    ckpt = torch.load(path, map_location="cpu", weights_only=False)
     clf = MLP(ckpt["d_in"], len(ckpt["classes"]), ckpt["hidden"])
-    clf.load_state_dict(ckpt["state_dict"]); clf.eval()
+    clf.load_state_dict(ckpt["state_dict"])
+    clf.eval()
     from sentence_transformers import SentenceTransformer
     enc = SentenceTransformer(ckpt["encoder"], device="cpu")
     enc.max_seq_length = ckpt.get("max_len", 256)
@@ -40,11 +69,12 @@ def validate(df):
     missing = [c for c in REQUIRED if c not in df.columns]
     if missing == ["transcript"] and "human_transcript" in df.columns:
         df = df.rename(columns={"human_transcript": "transcript"})
-        st.info("No `transcript` column, so the `human_transcript` column is used instead.")
+        st.info(
+            "No `transcript` column, so the `human_transcript` column is used instead.")
         missing = []
     if missing:
         return None, f"The CSV is missing the required column(s): {', '.join(missing)}. " \
-                     f"It needs at least `start_s` (clip start in seconds) and `transcript` (clip text)."
+            f"It needs at least `start_s` (clip start in seconds) and `transcript` (clip text)."
     df = df.copy()
     df["start_s"] = pd.to_numeric(df["start_s"], errors="coerce")
     if df["start_s"].isna().all():
@@ -57,8 +87,10 @@ def predict(df, enc, clf, ckpt, bar):
     texts = [t.strip() or "[خالی]" for t in df["transcript"]]
     B, out = 16, []
     for i in range(0, len(texts), B):
-        out.append(enc.encode(texts[i:i + B], batch_size=B, convert_to_numpy=True))
-        bar.progress(min(1.0, (i + B) / len(texts)), text=f"Encoding clips {min(i + B, len(texts))}/{len(texts)}")
+        out.append(enc.encode(texts[i:i + B],
+                   batch_size=B, convert_to_numpy=True))
+        bar.progress(min(1.0, (i + B) / len(texts)),
+                     text=f"Encoding clips {min(i + B, len(texts))}/{len(texts)}")
     X = (np.concatenate(out) - ckpt["mu"]) / ckpt["sd"]
     with torch.no_grad():
         P = torch.softmax(clf(torch.tensor(X, dtype=torch.float32)), 1).numpy()
@@ -68,7 +100,8 @@ def predict(df, enc, clf, ckpt, bar):
     res["confidence"] = P.max(1).round(3)
     for j, c in enumerate(cls):
         res[f"p_{c}"] = P[:, j].round(4)
-    empty = res["transcript"].str.strip().str.len() < 3      # no text -> no emotion guess
+    # no text -> no emotion guess
+    empty = res["transcript"].str.strip().str.len() < 3
     res.loc[empty, "predicted_emotion"] = "no text"
     res.loc[empty, ["confidence"] + [f"p_{c}" for c in cls]] = np.nan
     return res
@@ -83,10 +116,12 @@ if up is None:
 try:
     raw = pd.read_csv(up, encoding="utf-8-sig")
 except Exception as e:
-    st.error(f"Could not read the file as CSV: {e}"); st.stop()
+    st.error(f"Could not read the file as CSV: {e}")
+    st.stop()
 df, err = validate(raw)
 if err:
-    st.error(err); st.stop()
+    st.error(err)
+    st.stop()
 
 enc, clf, ckpt = load_models()
 t0 = time.time()
@@ -127,6 +162,7 @@ st.subheader("Predicted emotion for every clip")
 show = ["start_s", "predicted_emotion", "confidence", "transcript"]
 show = [c for c in ["segment_id", "speaker"] if c in res.columns] + show
 st.dataframe(res[show], use_container_width=True, height=420)
-buf = io.StringIO(); res.drop(columns=["minute"]).to_csv(buf, index=False)
+buf = io.StringIO()
+res.drop(columns=["minute"]).to_csv(buf, index=False)
 st.download_button("Download predictions as CSV", buf.getvalue().encode("utf-8-sig"),
                    file_name="emotion_predictions.csv", mime="text/csv")
